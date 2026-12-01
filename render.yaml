@@ -7,5 +7,11 @@ services:
     envVars:
       - key: GROQ_API_KEY
         sync: false
+      - key: CUSTOM_LLM_URL
+        sync: false
+      - key: CUSTOM_LLM_API_KEY
+        sync: false
+      - key: CUSTOM_LLM_MODEL
+        value: PedroLilo/llama-3.1-8b-c-tutor
       - key: PYTHON_VERSION
         value: 3.11.9
