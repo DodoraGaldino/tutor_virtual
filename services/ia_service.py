@@ -18,7 +18,7 @@ HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 CUSTOM_LLM_API_KEY = (os.getenv("CUSTOM_LLM_API_KEY") or HF_TOKEN or "").strip()
 CUSTOM_LLM_MODEL = os.getenv("CUSTOM_LLM_MODEL", "PedroLilo/llama-3.1-8b-c-tutor").strip()
 CUSTOM_LLM_PROVIDER = os.getenv("CUSTOM_LLM_PROVIDER", "").strip().lower()
-CUSTOM_LLM_TIMEOUT = float(os.getenv("CUSTOM_LLM_TIMEOUT", "60"))
+CUSTOM_LLM_TIMEOUT = float(os.getenv("CUSTOM_LLM_TIMEOUT", "90"))
 
 # Modelos disponíveis na Groq (fallback de texto e visão)
 MODELOS_TEXTO = [
