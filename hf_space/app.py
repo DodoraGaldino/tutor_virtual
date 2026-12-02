@@ -1,12 +1,10 @@
 import os
 import threading
-from contextlib import asynccontextmanager
-from typing import List, Optional
+from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException
+import gradio as gr
 from huggingface_hub import hf_hub_download, list_repo_files
 from llama_cpp import Llama
-from pydantic import BaseModel
 
 GGUF_REPO_ID = os.getenv("GGUF_REPO_ID", "PedroLilo/llama-3.1-8b-c-tutor-gguf").strip()
 GGUF_FILENAME = os.getenv("GGUF_FILENAME", "").strip()
@@ -15,8 +13,14 @@ SPACE_API_KEY = os.getenv("SPACE_API_KEY", "").strip()
 LLM_CTX = int(os.getenv("LLM_CTX", "4096"))
 LLM_THREADS = int(os.getenv("LLM_THREADS", "2"))
 
+DEFAULT_SYSTEM_PROMPT = (
+    "Você é o Tutor Virtual do PET-BSI, especializado em Sistemas de Informação. "
+    "Responda de forma clara, didática e acolhedora, sem utilizar emojis."
+)
+
 _llm: Optional[Llama] = None
 _load_error: Optional[str] = None
+_load_done = threading.Event()
 _infer_lock = threading.Lock()
 
 
@@ -32,7 +36,7 @@ def _escolher_arquivo_gguf(repo_id: str) -> str:
     return arquivos[0]
 
 
-def _carregar_modelo() -> None:
+def _carregar_modelo_em_background() -> None:
     global _llm, _load_error
     try:
         nome_arquivo = _escolher_arquivo_gguf(GGUF_REPO_ID)
@@ -51,101 +55,61 @@ def _carregar_modelo() -> None:
     except Exception as exc:
         _load_error = repr(exc)
         print("Erro ao carregar GGUF:", _load_error)
+    finally:
+        _load_done.set()
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    threading.Thread(target=_carregar_modelo, daemon=True).start()
-    yield
+threading.Thread(target=_carregar_modelo_em_background, daemon=True).start()
 
 
-app = FastAPI(
-    title="Tutor Virtual GGUF Inference",
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
-    lifespan=lifespan,
-)
+def responder(pergunta: str, system_prompt: str = "", api_key: str = "") -> str:
+    if SPACE_API_KEY and api_key != SPACE_API_KEY:
+        raise gr.Error("Chave de API inválida.")
 
+    if not pergunta or not pergunta.strip():
+        raise gr.Error("Envie uma pergunta válida.")
 
-class ChatMessage(BaseModel):
-    role: str
-    content: str
+    if not _load_done.is_set():
+        raise gr.Error("O modelo ainda está sendo carregado. Tente novamente em instantes.")
 
+    if _load_error or _llm is None:
+        raise gr.Error(f"Falha ao carregar o modelo: {_load_error}")
 
-class ChatCompletionRequest(BaseModel):
-    model: Optional[str] = None
-    messages: List[ChatMessage]
-    temperature: float = 0.4
-    max_tokens: int = 1024
-
-
-class SimpleChatRequest(BaseModel):
-    pergunta: str
-    system_prompt: Optional[str] = None
-
-
-def _validar_chave(authorization: Optional[str]) -> None:
-    if not SPACE_API_KEY:
-        return
-    esperado = f"Bearer {SPACE_API_KEY}"
-    if authorization != esperado:
-        raise HTTPException(status_code=401, detail="Não autorizado.")
-
-
-def _garantir_modelo_pronto() -> Llama:
-    if _load_error:
-        raise HTTPException(status_code=500, detail=f"Falha ao carregar modelo: {_load_error}")
-    if _llm is None:
-        raise HTTPException(status_code=503, detail="Modelo ainda está sendo baixado/carregado.")
-    return _llm
-
-
-@app.get("/")
-def health():
-    if _load_error:
-        return {"status": "error", "detail": _load_error}
-    if _llm is None:
-        return {"status": "loading", "repo": GGUF_REPO_ID}
-    return {"status": "ok", "repo": GGUF_REPO_ID}
-
-
-@app.post("/v1/chat/completions")
-def chat_completions(
-    body: ChatCompletionRequest,
-    authorization: Optional[str] = Header(default=None),
-):
-    _validar_chave(authorization)
-    llm = _garantir_modelo_pronto()
-
-    msgs = [{"role": m.role, "content": m.content} for m in body.messages]
-    with _infer_lock:
-        resultado = llm.create_chat_completion(
-            messages=msgs,
-            temperature=body.temperature,
-            max_tokens=body.max_tokens,
-        )
-    return resultado
-
-
-@app.post("/chat")
-def simple_chat(
-    body: SimpleChatRequest,
-    authorization: Optional[str] = Header(default=None),
-):
-    _validar_chave(authorization)
-    llm = _garantir_modelo_pronto()
-
-    msgs = []
-    if body.system_prompt:
-        msgs.append({"role": "system", "content": body.system_prompt})
-    msgs.append({"role": "user", "content": body.pergunta})
+    prompt_sistema = system_prompt.strip() if system_prompt and system_prompt.strip() else DEFAULT_SYSTEM_PROMPT
+    mensagens = [
+        {"role": "system", "content": prompt_sistema},
+        {"role": "user", "content": pergunta.strip()},
+    ]
 
     with _infer_lock:
-        resultado = llm.create_chat_completion(
-            messages=msgs,
+        resultado = _llm.create_chat_completion(
+            messages=mensagens,
             temperature=0.4,
             max_tokens=1024,
         )
-    conteudo = resultado["choices"][0]["message"]["content"]
-    return {"resposta": conteudo}
+
+    return resultado["choices"][0]["message"]["content"].strip()
+
+
+with gr.Blocks(title="Tutor Virtual PET-BSI LLM") as demo:
+    gr.Markdown("## Tutor Virtual PET-BSI — Modelo GGUF")
+    gr.Markdown(f"Repositório carregado: `{GGUF_REPO_ID}`")
+
+    entrada = gr.Textbox(label="Pergunta", placeholder="Digite sua dúvida...", lines=3)
+    with gr.Accordion("Configurações avançadas (opcional)", open=False):
+        sys_input = gr.Textbox(label="System Prompt", value="", lines=2)
+        key_input = gr.Textbox(label="API Key (se configurada)", value="", type="password")
+
+    botao = gr.Button("Enviar", variant="primary")
+    saida = gr.Textbox(label="Resposta", lines=8)
+
+    botao.click(
+        fn=responder,
+        inputs=[entrada, sys_input, key_input],
+        outputs=saida,
+        api_name="chat",
+    )
+
+
+if __name__ == "__main__":
+    demo.launch()

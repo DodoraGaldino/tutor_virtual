@@ -32,3 +32,4 @@ model.push_to_hub_gguf(
 )
 
 print(f"Concluído! Modelo GGUF disponível em: https://huggingface.co/{REPO_DESTINO_GGUF}")
+

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from typing import Optional
@@ -11,12 +12,12 @@ load_dotenv()
 chave = os.getenv("GROQ_API_KEY")
 cliente = Groq(api_key=chave) if chave else None
 
-# Configuração opcional da IA treinada pelos colegas (ex.: Hugging Face Space / Endpoint OpenAI-compatible)
+# Configuração opcional da IA treinada pelos colegas (HF Space Gradio ou endpoint OpenAI-compatible)
 CUSTOM_LLM_URL = os.getenv("CUSTOM_LLM_URL", "").strip()
-CUSTOM_LLM_API_KEY = (
-    os.getenv("CUSTOM_LLM_API_KEY") or os.getenv("HF_TOKEN") or ""
-).strip()
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+CUSTOM_LLM_API_KEY = (os.getenv("CUSTOM_LLM_API_KEY") or HF_TOKEN or "").strip()
 CUSTOM_LLM_MODEL = os.getenv("CUSTOM_LLM_MODEL", "PedroLilo/llama-3.1-8b-c-tutor").strip()
+CUSTOM_LLM_PROVIDER = os.getenv("CUSTOM_LLM_PROVIDER", "").strip().lower()
 CUSTOM_LLM_TIMEOUT = float(os.getenv("CUSTOM_LLM_TIMEOUT", "60"))
 
 # Modelos disponíveis na Groq (fallback de texto e visão)
@@ -63,6 +64,18 @@ SYSTEM_PROMPT = (
 )
 
 
+def _usar_protocolo_gradio(url_base: str) -> bool:
+    """Identifica se a URL aponta para um Space Gradio."""
+    if CUSTOM_LLM_PROVIDER == "gradio":
+        return True
+    if CUSTOM_LLM_PROVIDER == "openai":
+        return False
+    url = url_base.rstrip("/").lower()
+    if url.endswith("/v1/chat/completions") or url.endswith("/chat"):
+        return False
+    return ".hf.space" in url or "/gradio_api/" in url or "/call/" in url
+
+
 def _resolver_endpoint_custom(url_base: str) -> str:
     """Normaliza a URL configurada para o endpoint OpenAI-compatible de chat."""
     url = url_base.rstrip("/")
@@ -71,8 +84,68 @@ def _resolver_endpoint_custom(url_base: str) -> str:
     return f"{url}/v1/chat/completions"
 
 
+def _extrair_resposta_sse_gradio(corpo_sse: str) -> str:
+    """Extrai a resposta final do stream SSE retornado pelo endpoint Gradio."""
+    evento_atual: Optional[str] = None
+    for linha in corpo_sse.splitlines():
+        linha = linha.strip()
+        if linha.startswith("event:"):
+            evento_atual = linha.split(":", 1)[1].strip()
+        elif linha.startswith("data:"):
+            bruto = linha.split(":", 1)[1].strip()
+            if evento_atual == "error":
+                raise RuntimeError(f"Erro no Gradio Space: {bruto}")
+            if evento_atual == "complete":
+                dados = json.loads(bruto)
+                if isinstance(dados, list) and dados:
+                    texto = str(dados[0]).strip()
+                    if texto:
+                        return texto
+    raise RuntimeError("Stream SSE do Gradio terminou sem evento complete.")
+
+
+def _chamar_gradio_space(pergunta: str) -> str:
+    """Consulta um Space Gradio usando a API REST nativa (/gradio_api/call/chat)."""
+    url = CUSTOM_LLM_URL.rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    # Envia token Bearer ao proxy do Hugging Face apenas quando for token HF (hf_...)
+    token_hf = HF_TOKEN or (CUSTOM_LLM_API_KEY if CUSTOM_LLM_API_KEY.startswith("hf_") else "")
+    if token_hf:
+        headers["Authorization"] = f"Bearer {token_hf}"
+
+    payload = {"data": [pergunta, SYSTEM_PROMPT, CUSTOM_LLM_API_KEY]}
+    prefixos = (
+        [url]
+        if ("/gradio_api/call/" in url or "/call/" in url)
+        else [f"{url}/gradio_api/call/chat", f"{url}/call/chat"]
+    )
+
+    with httpx.Client(timeout=CUSTOM_LLM_TIMEOUT, follow_redirects=True) as http:
+        event_id: Optional[str] = None
+        endpoint_usado: Optional[str] = None
+
+        for endpoint in prefixos:
+            res = http.post(endpoint, json=payload, headers=headers)
+            if res.status_code == 404:
+                continue
+            res.raise_for_status()
+            event_id = res.json().get("event_id")
+            endpoint_usado = endpoint
+            break
+
+        if not event_id or not endpoint_usado:
+            raise RuntimeError("Endpoint Gradio /gradio_api/call/chat não encontrado.")
+
+        sse_res = http.get(f"{endpoint_usado}/{event_id}", headers=headers)
+        sse_res.raise_for_status()
+        return _extrair_resposta_sse_gradio(sse_res.text)
+
+
 def _chamar_modelo_custom(pergunta: str) -> str:
-    """Consulta o modelo fine-tuned hospedado em URL externa (HF Space / Endpoint)."""
+    """Consulta o modelo fine-tuned hospedado em URL externa (Gradio Space ou OpenAI-compatible)."""
+    if _usar_protocolo_gradio(CUSTOM_LLM_URL):
+        return _chamar_gradio_space(pergunta)
+
     endpoint = _resolver_endpoint_custom(CUSTOM_LLM_URL)
     headers = {"Content-Type": "application/json"}
     if CUSTOM_LLM_API_KEY:
